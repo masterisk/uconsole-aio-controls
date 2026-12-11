@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uconsole-aio-controls"
+version = "0.1.0"
+description = "Desktop and per-feature tray power controls for the HackerGadgets uConsole AIO V2"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {file = "LICENSE"}
+dependencies = ["PyQt6>=6.4"]
+
+[project.scripts]
+aio-controls = "aio_controls:main"
+
+[tool.setuptools]
+py-modules = ["aio_controls"]
