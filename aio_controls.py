@@ -3,17 +3,85 @@
 
 GUI: python3 aio_controls.py
 Read-only CLI: python3 aio_controls.py --status
-No boot changes, service changes, or elevated helper required (gpio group).
+Optional boot restoration uses a separately installed service (gpio group).
 """
 import argparse
 import json
+import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 
 FEATURES = {"GPS": 27, "LoRa": 16, "SDR": 7, "Internal USB": 23}
+
+
+class BootSettings:
+    """Validate and atomically save power preferences, never arbitrary GPIOs."""
+    def __init__(self, path=None):
+        directory = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
+        self.path = Path(path) if path else directory / 'uconsole-aio-controls/boot.json'
+
+    def load(self):
+        try:
+            text = self.path.read_text(encoding='utf-8')
+        except FileNotFoundError:
+            return {}
+        data = json.loads(text)
+        if not isinstance(data, dict) or set(data) != {'version', 'features'} or type(data['version']) is not int or data['version'] != 1:
+            raise ValueError('Invalid boot settings format; no settings were changed.')
+        features = data['features']
+        if not isinstance(features, dict) or set(features) - FEATURES.keys():
+            raise ValueError('Boot settings contain an unknown feature.')
+        for entry in features.values():
+            if not isinstance(entry, dict) or set(entry) != {'on', 'allow_conflict'} or any(type(value) is not bool for value in entry.values()):
+                raise ValueError('Each boot setting must contain boolean on and allow_conflict values.')
+        return features
+
+    def set(self, name, on, allow_conflict=False):
+        if name not in FEATURES or type(on) is not bool or type(allow_conflict) is not bool:
+            raise ValueError('Invalid boot power preference.')
+        features = self.load()
+        features[name] = {'on': on, 'allow_conflict': allow_conflict}
+        self._save(features)
+
+    def remove(self, name):
+        features = self.load()
+        features.pop(name, None)
+        self._save(features)
+
+    def _save(self, features):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.path.parent, delete=False) as stream:
+                temporary = stream.name
+                json.dump({'version': 1, 'features': features}, stream, indent=2)
+                stream.write('\n')
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.path)
+        finally:
+            if temporary and os.path.exists(temporary):
+                os.unlink(temporary)
+
+
+def apply_boot(settings, controller=None):
+    # Validate the complete file before issuing any hardware commands.
+    features = settings.load()
+    controller = Controller() if controller is None else controller
+    failures = 0
+    for name, entry in features.items():
+        try:
+            controller.set(name, entry['on'], allow_conflict=entry['allow_conflict'])
+            print(f"{name}: restored {'on' if entry['on'] else 'off'}")
+        except Exception as error:
+            failures += 1
+            print(f'{name}: not restored: {error}', file=sys.stderr)
+    return 1 if failures else 0
 
 
 @dataclass
@@ -65,11 +133,11 @@ class Controller:
         return after
 
 
-def gui():
+def gui(settings_path=None):
     from PyQt6.QtCore import Qt, QTimer
     from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor, QPen, QFont
     from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
-        QHBoxLayout, QLabel, QPushButton, QFrame, QMessageBox, QSystemTrayIcon, QMenu)
+        QHBoxLayout, QLabel, QPushButton, QFrame, QMessageBox, QSystemTrayIcon, QMenu, QCheckBox)
 
     icon = QIcon.fromTheme("network-wireless")
     if icon.isNull():
@@ -93,11 +161,20 @@ def gui():
         def __init__(self):
             super().__init__()
             self.controller = Controller()
+            self.boot_settings = BootSettings(settings_path)
+            self.boot_checks = {}
+            self.boot_reassign = {}
+            self.boot_error = None
+            try:
+                saved_boot = self.boot_settings.load()
+            except Exception as error:
+                saved_boot = {}
+                self.boot_error = str(error)
             self.rows = {}
             self.setWindowTitle("AIO Radio Controls")
             self.setWindowIcon(icon)
             self.setMinimumWidth(470)
-            self.resize(500, 430)
+            self.resize(540, 560)
             root = QWidget()
             self.setCentralWidget(root)
             layout = QVBoxLayout(root)
@@ -110,7 +187,9 @@ def gui():
             for name, pin in FEATURES.items():
                 frame = QFrame()
                 frame.setFrameShape(QFrame.Shape.StyledPanel)
-                row = QHBoxLayout(frame)
+                frame_layout = QVBoxLayout(frame)
+                row = QHBoxLayout()
+                frame_layout.addLayout(row)
                 dot = QLabel("●")
                 dot.setStyleSheet("font-size: 22px")
                 row.addWidget(dot)
@@ -129,12 +208,30 @@ def gui():
                 off.clicked.connect(lambda _, n=name: self.change(n, False))
                 row.addWidget(on)
                 row.addWidget(off)
+                options = QHBoxLayout()
+                remember = QCheckBox('Restore on boot')
+                reassign = QCheckBox('Allow pin reassignment')
+                reassign.setToolTip('Allow boot restoration to replace another function assigned to this GPIO.')
+                remember.setChecked(name in saved_boot)
+                reassign.setChecked(saved_boot.get(name, {}).get('allow_conflict', False))
+                remember.setEnabled(self.boot_error is None)
+                reassign.setEnabled(name in saved_boot and self.boot_error is None)
+                self.boot_checks[name] = remember
+                self.boot_reassign[name] = reassign
+                remember.toggled.connect(lambda checked, n=name: self.remember_boot(n, checked))
+                reassign.toggled.connect(lambda checked, n=name: self.allow_boot_reassignment(n, checked))
+                options.addWidget(remember)
+                options.addWidget(reassign)
+                options.addStretch()
+                frame_layout.addLayout(options)
                 layout.addWidget(frame)
                 self.rows[name] = (dot, status, on, off, frame)
-            footer = QLabel("Changes apply now. Boot settings stay unchanged.\nStatus shows the power-enable signal, not GPS fix or radio activity.")
+            footer = QLabel("Restore on boot remembers the last successful On/Off setting.\nRequires the optional boot service (see README).\nStatus shows power, not GPS fix or radio activity.")
             footer.setWordWrap(True)
             layout.addWidget(footer)
             self.note = QLabel("")
+            if self.boot_error:
+                self.note.setText('Boot settings unavailable: ' + self.boot_error)
             self.note.setWordWrap(True)
             layout.addWidget(self.note)
             self.tray = QSystemTrayIcon(icon, self)
@@ -178,6 +275,42 @@ def gui():
             self.showNormal()
             self.raise_()
             self.activateWindow()
+
+        def set_checkbox(self, checkbox, checked):
+            previous = checkbox.blockSignals(True)
+            checkbox.setChecked(checked)
+            checkbox.blockSignals(previous)
+
+        def remember_boot(self, name, enabled):
+            try:
+                if enabled:
+                    state = self.controller.read(name)
+                    if state.mode != 'op' or state.level not in ('hi', 'lo'):
+                        raise RuntimeError('Choose On or Off first, then enable Restore on boot.')
+                    self.boot_settings.set(name, state.powered)
+                else:
+                    self.boot_settings.remove(name)
+                self.boot_reassign[name].setEnabled(enabled)
+                self.set_checkbox(self.boot_reassign[name], False)
+                self.note.setText(f"{name}: {'last power state will be restored at boot' if enabled else 'left unchanged at boot'}")
+            except Exception as error:
+                self.set_checkbox(self.boot_checks[name], not enabled)
+                QMessageBox.warning(self, 'Could not save boot preference', str(error))
+
+        def allow_boot_reassignment(self, name, enabled):
+            try:
+                if enabled:
+                    result = QMessageBox.question(self, 'Allow pin reassignment at boot?',
+                        f"Restoring {name} at boot may replace another function on GPIO{FEATURES[name]} (for example SPI).\nOnly allow this if that interface is not needed.",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
+                    if result != QMessageBox.StandardButton.Yes:
+                        self.set_checkbox(self.boot_reassign[name], False)
+                        return
+                entry = self.boot_settings.load()[name]
+                self.boot_settings.set(name, entry['on'], enabled)
+            except Exception as error:
+                self.set_checkbox(self.boot_reassign[name], not enabled)
+                QMessageBox.warning(self, 'Could not save boot preference', str(error))
 
         def refresh(self):
             summary = []
@@ -233,6 +366,13 @@ def gui():
                         return
                 self.controller.set(name, on, allow_conflict=takeover)
                 self.note.setText(f"{name} turned {'on' if on else 'off'} · verified from GPIO")
+                if self.boot_checks[name].isChecked():
+                    try:
+                        entry = self.boot_settings.load()[name]
+                        self.boot_settings.set(name, on, entry['allow_conflict'])
+                        self.note.setText(f"{name} turned {'on' if on else 'off'} · also saved for boot")
+                    except Exception as error:
+                        QMessageBox.warning(self, 'Power changed, boot preference not saved', str(error))
             except Exception as error:
                 QMessageBox.warning(self, "Could not change power", str(error))
             finally:
@@ -254,8 +394,22 @@ def gui():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--status", action="store_true", help="Read GPIO status without changing anything")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--status", action="store_true", help="Read GPIO status without changing anything")
+    parser.add_argument('--config', type=Path, help='Boot settings file (defaults to the user configuration directory)')
+    modes.add_argument('--apply-boot', action='store_true', help='Restore saved power states without opening the GUI')
+    modes.add_argument('--boot-status', action='store_true', help='Print saved boot preferences as JSON')
     args = parser.parse_args()
+    if args.apply_boot or args.boot_status:
+        try:
+            settings = BootSettings(args.config)
+            if args.boot_status:
+                print(json.dumps(settings.load(), indent=2))
+                return 0
+            return apply_boot(settings)
+        except Exception as error:
+            print(f'Boot settings: {error}', file=sys.stderr)
+            return 1
     if args.status:
         controller = Controller()
         data = {}
@@ -269,7 +423,7 @@ def main():
         return int(any("error" in row for row in data.values()))
     from PyQt6.QtWidgets import QApplication
     app = QApplication(sys.argv)
-    return gui()
+    return gui(args.config)
 
 
 if __name__ == "__main__":
